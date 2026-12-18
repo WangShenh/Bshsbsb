@@ -1,0 +1,835 @@
+local ZenithUI = loadstring(game:HttpGet(
+	"https://raw.githubusercontent.com/JustAScriptAoi/TestOnly/refs/heads/LOL/ZenithLibrary.lua"
+))()
+
+local function GetSeasonalTheme()
+	local now = os.date("*t")
+	local m, d = now.month, now.day
+	if m == 12 and d >= 1 and d <= 31 then
+		return "Christmas"
+	elseif m == 10 and d >= 1 and d <= 31 then
+		return "Halloween"
+	elseif (m == 2 and d >= 15) or (m == 3 and d <= 31) then
+		return "Ramadhan"
+	end
+	return "CyberPunk"
+end
+
+local SelectedTheme = GetSeasonalTheme()
+
+local Window = ZenithUI:CreateWindow({
+	Title = "Wonder Chase",
+	Author = "FhriiX7",
+	Icon = "youtube",
+	Theme = SelectedTheme,
+	Width = 520,
+	Height = 420,
+})
+
+Window:AddNotify({
+	Title = "Wonder Chase",
+	Text = "Wonder Chase loaded (" .. SelectedTheme .. ")",
+	UseIcon = true,
+	Icon = "check",
+	StartedNotify = 0,
+	EndedNotify = 4,
+})
+
+local MainTab = Window:AddTab({ Name = "Main", Icon = "house" })
+
+local Player = game:GetService("Players").LocalPlayer
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local LocalizationService = game:GetService("LocalizationService")
+
+local ReplayDelay = 1
+
+local function GetHRP()
+	local char = Player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function GetNearestPortalPos()
+	local hrp = GetHRP()
+	if not hrp then return nil end
+	local nearestPos, minDist = nil, math.huge
+	local teleporters = Workspace:FindFirstChild("Utility") and Workspace.Utility:FindFirstChild("Teleporters")
+	if teleporters then
+		for _, v in pairs(teleporters:GetDescendants()) do
+			if v:IsA("BasePart") and v.Name == "Collision" then
+				local dist = (hrp.Position - v.Position).Magnitude
+				if dist < minDist then
+					minDist = dist
+					nearestPos = v.Position
+				end
+			end
+		end
+	end
+	return nearestPos
+end
+
+local function InstantTP(pos)
+	local hrp = GetHRP()
+	if hrp then
+		hrp.Velocity = Vector3.new(0, 0, 0)
+		hrp.CFrame = typeof(pos) == "CFrame" and pos or CFrame.new(pos)
+	end
+end
+
+local function MoveToPortal(pos)
+	for i = 1, 5 do InstantTP(pos) task.wait(0.1) end
+end
+
+local function WaitForResultsToClose()
+	for i = 1, 40 do
+		task.wait(0.5)
+		local ok, visible = pcall(function()
+			local resultsUI = Player.PlayerGui.PlayerUi.Popups.ObbyResults
+			return resultsUI and resultsUI.Visible
+		end)
+		if not ok or not visible then return end
+	end
+end
+
+local function AutoReplayLogic()
+	local clicked = false
+	for attempt = 1, 10 do
+		pcall(function()
+			local replayBtn = Player.PlayerGui.PlayerUi.Popups.ObbyResults.ReplayButton
+			if not replayBtn or not replayBtn.Visible then return end
+			if firesignal then
+				firesignal(replayBtn.MouseButton1Click)
+				firesignal(replayBtn.MouseButton1Down)
+				firesignal(replayBtn.MouseButton1Up)
+			else
+				replayBtn:Activate()
+			end
+			clicked = true
+		end)
+		if clicked then break end
+		task.wait(ReplayDelay)
+	end
+	WaitForResultsToClose()
+	task.wait(1)
+end
+
+task.spawn(function()
+	pcall(function()
+		local VirtualUser = game:GetService("VirtualUser")
+		Player.Idled:Connect(function()
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end)
+		while task.wait(60) do
+			pcall(function()
+				VirtualUser:SetKeyDown(Enum.KeyCode.Space)
+				task.wait(0.1)
+				VirtualUser:SetKeyUp(Enum.KeyCode.Space)
+			end)
+		end
+	end)
+end)
+
+local PATH_FOLDER = "WonderChasePaths"
+local PATH_FILE = PATH_FOLDER .. "/" .. tostring(game.PlaceId) .. ".json"
+local Recording = false
+local Capturing = false
+local Replaying = false
+local RecordedFrames = {}
+local LoadedFrames = nil
+local RecordThread
+local CaptureThread
+local ReplayThread
+local CollectThread
+local LastScore
+local MaxScore = 22000
+
+local function notify(text)
+	Window:AddNotify({
+		Title = "Wonder Chase",
+		Text = text,
+		UseIcon = true,
+		Icon = "check",
+		StartedNotify = 0,
+		EndedNotify = 3,
+	})
+end
+
+local function savePath()
+	if #RecordedFrames == 0 or not writefile then
+		notify("Nothing to save")
+		return
+	end
+	if makefolder and isfolder and not isfolder(PATH_FOLDER) then
+		makefolder(PATH_FOLDER)
+	end
+	writefile(PATH_FILE, HttpService:JSONEncode(RecordedFrames))
+	LoadedFrames = RecordedFrames
+	RecordedFrames = {}
+	notify("Saved " .. game.PlaceId)
+end
+
+local function loadPath()
+	if not readfile or not isfile or not isfile(PATH_FILE) then
+		return nil
+	end
+	local ok, frames = pcall(function()
+		return HttpService:JSONDecode(readfile(PATH_FILE))
+	end)
+	if ok and type(frames) == "table" then
+		return frames
+	end
+	return nil
+end
+
+local function resultsVisible()
+	local ok, visible = pcall(function()
+		return Player.PlayerGui.PlayerUi.Popups.ObbyResults.Visible
+	end)
+	return ok and visible
+end
+
+local function scoreReached()
+	if not LastScore then
+		return false
+	end
+	local value = tonumber((LastScore:gsub(",", "")))
+	return value ~= nil and value >= MaxScore
+end
+
+local PendingCollect = false
+
+local function collectAll()
+	if Capturing then
+		PendingCollect = true
+	end
+	if CollectThread then
+		return
+	end
+	CollectThread = task.defer(function()
+		local pickups = Workspace:FindFirstChild("Pickups")
+		if pickups then
+			for _, v in ipairs(pickups:GetChildren()) do
+				local hrp = GetHRP()
+				if hrp and v.Parent and v.Name == "Default" and v:FindFirstChild("TouchInterest") then
+					pcall(function()
+						v.CFrame = hrp.CFrame
+					end)
+					task.wait(1)
+				end
+			end
+		end
+		CollectThread = nil
+		notify("Collect All done")
+	end)
+end
+
+local function SetRecording(v)
+	Recording = v
+	if RecordThread then
+		task.cancel(RecordThread)
+		RecordThread = nil
+	end
+	if CaptureThread then
+		task.cancel(CaptureThread)
+		CaptureThread = nil
+	end
+	Capturing = v
+	PendingCollect = false
+	if not v then
+		return
+	end
+	RecordedFrames = {}
+
+	CaptureThread = task.spawn(function()
+		while Capturing do
+			if not Replaying then
+				local hrp = GetHRP()
+				if hrp then
+					local cf = hrp.CFrame
+					table.insert(RecordedFrames, {
+						Position = { cf.Position.X, cf.Position.Y, cf.Position.Z },
+						LookVector = { cf.LookVector.X, cf.LookVector.Y, cf.LookVector.Z },
+						UpVector = { cf.UpVector.X, cf.UpVector.Y, cf.UpVector.Z },
+						Collect = PendingCollect or nil,
+					})
+					PendingCollect = false
+				end
+			end
+			task.wait(0.1)
+		end
+	end)
+
+	RecordThread = task.spawn(function()
+		while Recording do
+			if resultsVisible() then
+				Capturing = false
+				if #RecordedFrames > 0 then
+					savePath()
+				end
+				AutoReplayLogic()
+				RecordedFrames = {}
+				Capturing = Recording
+			end
+			task.wait(0.25)
+		end
+	end)
+end
+
+local function SetReplaying(v)
+	Replaying = v
+	if ReplayThread then
+		task.cancel(ReplayThread)
+		ReplayThread = nil
+	end
+	if not v then
+		return
+	end
+	if not LoadedFrames then
+		notify("No path for this game yet")
+		return
+	end
+	ReplayThread = task.spawn(function()
+		while Replaying do
+			if scoreReached() then
+				break
+			end
+			for _, f in ipairs(LoadedFrames) do
+				if not Replaying or resultsVisible() then
+					break
+				end
+				local hrp = GetHRP()
+				if hrp then
+					local pos = Vector3.new(f.Position[1], f.Position[2], f.Position[3])
+					local look = Vector3.new(f.LookVector[1], f.LookVector[2], f.LookVector[3])
+					local up = Vector3.new(f.UpVector[1], f.UpVector[2], f.UpVector[3])
+					hrp.CFrame = CFrame.lookAt(pos, pos + look, up)
+				end
+				if f.Collect then
+					collectAll()
+				end
+				task.wait(0.1)
+			end
+			if not resultsVisible() then
+				local portal = GetNearestPortalPos()
+				if portal then
+					MoveToPortal(portal)
+				end
+			end
+			task.wait(ReplayDelay)
+			if scoreReached() then
+				break
+			end
+			AutoReplayLogic()
+			task.wait(2)
+		end
+		if scoreReached() then
+			Replaying = false
+			notify("Max score reached, AFK")
+		end
+	end)
+end
+
+local AutoClaimUGC = false
+local ClaimThread
+local TimerLabel
+local TargetTime
+local ScorePending = false
+local Finished = 0
+local ScoreLabel
+local ScheduleLabel
+local OVERLAY_NAME = "PROCUgc_ScreenOverlay"
+
+local Country = "??"
+pcall(function()
+	Country = LocalizationService:GetCountryRegionForPlayerAsync(Player)
+end)
+
+local AmPmCountries = {
+	ID = true, US = true, CA = true, AU = true, NZ = true, PH = true,
+	IN = true, PK = true, BD = true, MY = true, EG = true, SA = true,
+	MX = true, CO = true,
+}
+
+MarketplaceService.PromptPurchaseFinished:Connect(function()
+	Finished += 1
+end)
+
+local function addLabel(tab, text)
+	tab:AddSection({ Name = text })
+	local gui = CoreGui:FindFirstChild("ZenithUI")
+	if gui then
+		for _, obj in ipairs(gui:GetDescendants()) do
+			if obj:IsA("TextLabel") and obj.Text == text then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+local function setSchedule(text)
+	if ScheduleLabel then
+		ScheduleLabel.Text = "Claim Schedule: " .. text
+	end
+end
+
+local function formatSchedule(secs)
+	local left = string.format("%02d:%02d:%02d", secs // 3600, secs % 3600 // 60, secs % 60)
+	local format = AmPmCountries[Country] and "%d/%m %I:%M:%S %p" or "%d/%m %H:%M:%S"
+	return left .. " left | " .. os.date(format, os.time() + secs) .. " (" .. Country .. ")"
+end
+
+local function parseTime(text)
+	local clock = text:match("%d+:[%d:]+")
+	if not clock then
+		return nil
+	end
+	local parts = {}
+	for n in clock:gmatch("%d+") do
+		table.insert(parts, tonumber(n))
+	end
+	local multipliers = { 1, 60, 3600, 86400 }
+	local total = 0
+	for i = #parts, 1, -1 do
+		total += parts[i] * (multipliers[#parts - i + 1] or 0)
+	end
+	return total
+end
+
+local function getPopups()
+	local gui = Player:FindFirstChild("PlayerGui")
+	local ui = gui and gui:FindFirstChild("PlayerUi")
+	return ui and ui:FindFirstChild("Popups")
+end
+
+local function getPanels()
+	local popups = getPopups()
+	local ugc = popups and popups:FindFirstChild("UGCPanel")
+	local frame = ugc and ugc:FindFirstChild("PanelsFrame")
+	local all = frame and frame:FindFirstChild("AllPanels")
+	local list = {}
+	if not all then
+		return list
+	end
+	for _, panel in ipairs(all:GetChildren()) do
+		local number = panel.Name:match("^PROCUgc(%d*)$")
+		if number then
+			table.insert(list, { panel = panel, number = tonumber(number) or 0 })
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.number < b.number
+	end)
+	return list
+end
+
+local function isOnScreen(obj)
+	local current = obj
+	while current and current ~= Player do
+		if current:IsA("GuiObject") and not current.Visible then
+			return false
+		end
+		if current:IsA("LayerCollector") and not current.Enabled then
+			return false
+		end
+		current = current.Parent
+	end
+	return current == Player
+end
+
+local function findTimer()
+	local gui = Player:FindFirstChild("PlayerGui")
+	if not gui then
+		return nil
+	end
+	for _, obj in ipairs(gui:GetDescendants()) do
+		if obj:IsA("TextLabel") and isOnScreen(obj) then
+			local text = obj.Text:lower()
+			if (text:find("leaderboard") and text:find("reset")) or text:find("top 200 for the next") then
+				if parseTime(text) then
+					return obj
+				end
+				for _, label in ipairs(obj.Parent:GetDescendants()) do
+					if label:IsA("TextLabel") and isOnScreen(label) and parseTime(label.Text) then
+						return label
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function readTimer()
+	if not TimerLabel or not isOnScreen(TimerLabel) or not parseTime(TimerLabel.Text) then
+		TimerLabel = findTimer()
+	end
+	return TimerLabel and parseTime(TimerLabel.Text)
+end
+
+local function matchScore(obj)
+	local text = obj.Text:gsub("<.->", ""):lower()
+	return text:match("your total score.-:%s*([%d,]+)")
+end
+
+local function getLeaderboardScore()
+	for _, item in ipairs(getPanels()) do
+		local scores = item.panel:FindFirstChild("ScoresFrame", true)
+		if scores then
+			for _, row in ipairs(scores:GetChildren()) do
+				local scoreText = row:FindFirstChild("ScoreText", true)
+				if scoreText then
+					for _, label in ipairs(row:GetDescendants()) do
+						if label:IsA("TextLabel") and label ~= scoreText then
+							local text = label.Text
+							if text == Player.Name or text == "@" .. Player.Name or text == Player.DisplayName then
+								return scoreText.Text
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function showScore()
+	if ScoreLabel then
+		ScoreLabel.Text = "Your Score: " .. (LastScore or "Open the UGC panel once") .. " | Leaderboard: " .. (getLeaderboardScore() or "Not listed")
+	end
+end
+
+local function queueScore()
+	if ScorePending then
+		return
+	end
+	ScorePending = true
+	task.defer(function()
+		ScorePending = false
+		pcall(showScore)
+	end)
+end
+
+local function watchLabel(obj)
+	if not obj:IsA("TextLabel") then
+		return
+	end
+	obj:GetPropertyChangedSignal("Text"):Connect(function()
+		local score = matchScore(obj)
+		if score then
+			LastScore = score
+			queueScore()
+		elseif obj.Name == "ScoreText" then
+			queueScore()
+		end
+	end)
+	local score = matchScore(obj)
+	if score and isOnScreen(obj) then
+		LastScore = score
+		queueScore()
+	end
+end
+
+local function refreshScore()
+	local popups = getPopups()
+	if popups then
+		for _, obj in ipairs(popups:GetDescendants()) do
+			if obj:IsA("TextLabel") and isOnScreen(obj) then
+				local score = matchScore(obj)
+				if score then
+					LastScore = score
+					break
+				end
+			end
+		end
+	end
+	showScore()
+end
+
+local function getTargets()
+	local list = {}
+	local start = Workspace:FindFirstChild("Start")
+	if not start then
+		return list
+	end
+	for _, item in ipairs(start:GetChildren()) do
+		local number = item.Name:match("^PROCUgc(%d*)$")
+		local billboard = item:FindFirstChild("BillboardGui")
+		if number and billboard and billboard.Enabled then
+			table.insert(list, { item = item, billboard = billboard, number = tonumber(number) or 0 })
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.number < b.number
+	end)
+	return list
+end
+
+local function removeOverlay()
+	local gui = Player:FindFirstChild("PlayerGui")
+	local old = gui and gui:FindFirstChild(OVERLAY_NAME)
+	if old then
+		old:Destroy()
+	end
+end
+
+local function showOverlay(billboard)
+	removeOverlay()
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = OVERLAY_NAME
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = Player:WaitForChild("PlayerGui")
+
+	local container = Instance.new("Frame")
+	container.Name = "Container"
+	container.BackgroundTransparency = 1
+	container.Size = UDim2.fromOffset(240, 120)
+	container.Position = UDim2.new(0.5, -120, 0.15, 0)
+	container.Parent = screenGui
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 6)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	layout.VerticalAlignment = Enum.VerticalAlignment.Center
+	layout.Parent = container
+
+	for _, child in ipairs(billboard:GetChildren()) do
+		if child:IsA("GuiObject") then
+			local cloned = child:Clone()
+			cloned.Visible = true
+			cloned.Size = UDim2.new(1, 0, 0, 32)
+			cloned.Position = UDim2.fromScale(0, 0)
+			cloned.Parent = container
+		end
+	end
+end
+
+local function fireGui(obj)
+	if getconnections then
+		for _, conn in ipairs(getconnections(obj.MouseButton1Click)) do
+			conn:Fire()
+		end
+		for _, conn in ipairs(getconnections(obj.Activated)) do
+			conn:Fire()
+		end
+	end
+end
+
+local function claimAllOnce()
+	local count = 0
+	local gui = Player:FindFirstChild("PlayerGui")
+	if gui then
+		local overlay = gui:FindFirstChild(OVERLAY_NAME)
+		for _, obj in ipairs(gui:GetDescendants()) do
+			if obj:IsA("GuiButton") and not (overlay and obj:IsDescendantOf(overlay)) then
+				local label = (obj.Name .. " " .. (obj:IsA("TextButton") and obj.Text or "")):lower()
+				if label:find("claim") then
+					fireGui(obj)
+					count += 1
+				end
+			end
+		end
+	end
+	return count
+end
+
+local function claimTarget(target)
+	showOverlay(target.billboard)
+	local before = Finished
+	local fired = false
+	local prompt = target.item:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled and fireproximityprompt then
+		fireproximityprompt(prompt)
+		fired = true
+		task.wait(1)
+	end
+	if claimAllOnce() > 0 then
+		fired = true
+	end
+	if fired then
+		Window:AddNotify({
+			Title = "Auto Claim UGC",
+			Text = target.item.Name .. ": check the dialog, tap Buy",
+			UseIcon = true,
+			Icon = "check",
+			StartedNotify = 0,
+			EndedNotify = 8,
+		})
+		local start = os.clock()
+		repeat
+			task.wait(0.25)
+		until Finished > before or os.clock() - start > 60
+	end
+end
+
+local function StopClaim()
+	if ClaimThread then
+		task.cancel(ClaimThread)
+		ClaimThread = nil
+	end
+	removeOverlay()
+end
+
+local function StartAutoClaimUGC()
+	StopClaim()
+	ClaimThread = task.spawn(function()
+		local due = false
+		local misses = 0
+		local done = {}
+		local first = getTargets()[1]
+		if first then
+			showOverlay(first.billboard)
+		end
+		while AutoClaimUGC do
+			if not due and TargetTime and os.time() >= TargetTime then
+				due = true
+				misses = 0
+				table.clear(done)
+			end
+			if due then
+				setSchedule("Claiming now")
+				local target
+				for _, entry in ipairs(getTargets()) do
+					if not done[entry.item] then
+						target = entry
+						break
+					end
+				end
+				if target then
+					misses = 0
+					done[target.item] = true
+					pcall(claimTarget, target)
+				else
+					misses += 1
+					if misses >= 10 then
+						game:Shutdown()
+					end
+				end
+			else
+				local secs = readTimer()
+				if secs and (not TargetTime or TargetTime - os.time() > 5) then
+					TargetTime = os.time() + secs
+				end
+				setSchedule(TargetTime and formatSchedule(math.max(TargetTime - os.time(), 0)) or "Open the UGC panel once")
+			end
+			task.wait(1)
+		end
+	end)
+end
+
+LoadedFrames = loadPath()
+
+addLabel(MainTab, "Game Path Name: " .. game.PlaceId)
+
+MainTab:AddToggle({
+	Name = "Auto Record Move",
+	Default = false,
+	Icon = "zap",
+	Callback = function(v)
+		SetRecording(v)
+	end,
+})
+
+MainTab:AddButton({
+	Name = "Save Path",
+	Icon = "save",
+	Callback = function()
+		savePath()
+	end,
+})
+
+MainTab:AddSlider({
+	Name = "Max Score",
+	Min = 100,
+	Max = 150000,
+	Default = 22000,
+	Icon = "gauge",
+	Callback = function(v)
+		MaxScore = v
+	end,
+})
+
+MainTab:AddToggle({
+	Name = "Auto Replay Move",
+	Default = false,
+	Icon = "zap",
+	Callback = function(v)
+		SetReplaying(v)
+	end,
+})
+
+MainTab:AddButton({
+	Name = "Collect All Item",
+	Icon = "zap",
+	Callback = function()
+		collectAll()
+	end,
+})
+
+MainTab:AddSlider({
+	Name = "Auto Replay Delay",
+	Min = 0.1,
+	Max = 10,
+	Default = 1,
+	Icon = "gauge",
+	Callback = function(v)
+		ReplayDelay = v
+	end,
+})
+
+MainTab:AddButton({
+	Name = "Check Leaderboard",
+	Icon = "mouse-pointer-click",
+	Callback = function()
+		if not fireproximityprompt then return end
+		pcall(function()
+			for _, v in pairs(Workspace:GetDescendants()) do
+				if v.Name == "ClaimPrompt" and v:IsA("ProximityPrompt") then
+					fireproximityprompt(v)
+					break
+				end
+			end
+		end)
+	end,
+})
+
+ScoreLabel = addLabel(MainTab, "Your Score: Scanning...")
+ScheduleLabel = addLabel(MainTab, "Claim Schedule: -")
+
+MainTab:AddToggle({
+	Name = "Auto Claim UGC",
+	Default = false,
+	Icon = "zap",
+	Callback = function(v)
+		AutoClaimUGC = v
+		if v then
+			StartAutoClaimUGC()
+		else
+			StopClaim()
+		end
+	end,
+})
+
+if LoadedFrames then
+	notify("Path loaded: " .. game.PlaceId)
+end
+
+task.spawn(function()
+	local gui = Player:WaitForChild("PlayerGui")
+	gui.DescendantAdded:Connect(watchLabel)
+	for _, obj in ipairs(gui:GetDescendants()) do
+		watchLabel(obj)
+	end
+	while true do
+		pcall(refreshScore)
+		task.wait(1)
+	end
+end)
